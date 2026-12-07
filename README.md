@@ -16,8 +16,12 @@ A desktop-style web app (built with [NiceGUI](https://nicegui.io)) that:
 
 1. **Browses** papers from a chosen **source** and retrieves their abstracts:
    - the [ACL Anthology](https://aclanthology.org) (default; e.g. `acl-2026`),
-   - **EMNLP** and **NAACL** proceedings (also on the ACL Anthology; e.g.
-     `emnlp-2024`, `naacl-2024`),
+   - **EMNLP**, **NAACL**, **EACL**, **COLING**, **AACL-IJCNLP**, **CoNLL** and the
+     **TACL** journal (also on the ACL Anthology; e.g. `emnlp-2024`, `eacl-2026`,
+     `coling-2025`; pre-2020 events such as `conll-2019` work too),
+   - **ICML**, **AISTATS**, **COLT**, **UAI** and **CoRL** proceedings from
+     [PMLR](https://proceedings.mlr.press), by venue + year (e.g. `ICML 2025`)
+     or volume (`v267`) — titles, authors, PDFs **and abstracts** in one download,
    - **IJCAI** accepted-paper pages (e.g. <https://2026.ijcai.org/accepted-papers/>),
    - **OpenReview** venues — **ICLR / NeurIPS** and more — via the public JSON API,
      by venue id (e.g. `ICLR.cc/2024/Conference`, `NeurIPS.cc/2024/Conference`), and
@@ -29,7 +33,7 @@ A desktop-style web app (built with [NiceGUI](https://nicegui.io)) that:
      DBLP adapter works for any DBLP-indexed conference).
 
    The scraper is pluggable — adding another conference is one adapter in
-   `conference_analyzer/sources.py`.
+   `conflens/sources.py`.
 2. **Classifies** each paper with an LLM against a customizable
    **theme** (default *Agentic AI*), keeping only those whose core contribution
    matches.
@@ -145,7 +149,7 @@ pluggable *LLM provider* (which model), with every expensive step cached on disk
 ```mermaid
 flowchart LR
     UI["NiceGUI UI<br/>app.py"] --> PIPE["pipeline.py"]
-    PIPE --> SRC["sources.py<br/>ACL · EMNLP · NAACL · IJCAI · OpenReview · PSCC · ISGT Europe"]
+    PIPE --> SRC["sources.py<br/>ACL Anthology venues · PMLR (ICML …) · IJCAI · OpenReview · PSCC · ISGT Europe"]
     PIPE --> CLS["classifier.py"]
     PIPE --> TOP["topics.py<br/>model + summarize"]
     CLS --> LLM["llm.py<br/>Anthropic · OpenAI · LiteLLM"]
@@ -163,7 +167,7 @@ data-model and caching diagrams, plus extension points.
 
 | Stage | Module | Notes |
 |-------|--------|-------|
-| Sources | `conflens/sources.py` | Pluggable adapters (ACL Anthology, EMNLP, NAACL, IJCAI, OpenReview, PSCC, DBLP/ISGT Europe) behind one interface; registry + factory. |
+| Sources | `conflens/sources.py` | Pluggable adapters (ACL Anthology venues, PMLR, IJCAI, OpenReview, PSCC, DBLP/ISGT Europe) behind one interface; registry + factory. |
 | Scrape listing | `conflens/scraper.py` | ACL Anthology adapter: parses the event page; abstracts + authors fetched per paper and cached. |
 | Near-duplicates | `conflens/dedup.py` | Flags near-identical titles (union-find + `difflib`); dependency-free. |
 | Classify | `conflens/classifier.py` | Batched, structured-output calls; relevance + confidence + a one-line reason per paper (cached). |
@@ -175,11 +179,13 @@ data-model and caching diagrams, plus extension points.
 
 ## Configuration (in the UI)
 
-- **Source** — `ACL Anthology`, `EMNLP (ACL Anthology)`, `NAACL (ACL Anthology)`,
-  `IJCAI`, `OpenReview (ICLR / NeurIPS)`, `PSCC`, or `ISGT Europe (via DBLP)`.
-  Switching prefills the base URL and target below and relabels them. (ACL
-  Anthology, EMNLP and NAACL share one adapter — any of them accepts any
-  Anthology event slug, e.g. `acl-2024`, `emnlp-2023`, `naacl-2024`.)
+- **Source** — `ACL Anthology` and its venues (`EMNLP`, `NAACL`, `EACL`, `COLING`,
+  `AACL-IJCNLP`, `CoNLL`, `TACL`), the PMLR venues (`ICML`, `AISTATS`, `COLT`,
+  `UAI`, `CoRL`), `IJCAI`, `OpenReview (ICLR / NeurIPS)`, `PSCC`, or
+  `ISGT Europe (via DBLP)`. Switching prefills the base URL and target below and
+  relabels them. (All ACL Anthology entries share one adapter and accept any
+  Anthology event slug, e.g. `acl-2024`, `emnlp-2023`, `conll-2019`; likewise all
+  PMLR entries accept any PMLR venue + year or volume.)
 - **Base URL** — the site/API root (e.g. `https://aclanthology.org`,
   `https://2026.ijcai.org`, `https://api2.openreview.net`); change it to point at
   a mirror, another year, or the v1 API host (`https://api.openreview.net`).
@@ -187,7 +193,9 @@ data-model and caching diagrams, plus extension points.
   event URL; for IJCAI, the accepted-papers path or full URL; for OpenReview, the
   **venue id** (`ICLR.cc/2024/Conference`, `NeurIPS.cc/2024/Conference`) or a
   venue group URL; for PSCC, a **year** (`2024`, `2022`, …) or a full listing URL;
-  for ISGT Europe, a DBLP **venue + year** (`isgteurope 2024`) or proceedings key.
+  for ISGT Europe, a DBLP **venue + year** (`isgteurope 2024`) or proceedings key;
+  for PMLR venues, the **venue + year** as PMLR lists it (`ICML 2025`,
+  `AISTATS 2026`, `CoRL 2025`), a volume (`v267`) or a volume URL.
 
   > **Title-based sources** — PSCC and DBLP-backed venues (ISGT Europe) don't
   > expose abstracts, so classification runs on titles alone (still useful, just

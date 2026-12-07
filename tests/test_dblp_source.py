@@ -79,3 +79,35 @@ def test_parse_hits_skips_untitled_and_dedupes(tmp_path):
         "dblp-conf-isgteurope-0001OLKH24",
         "dblp-conf-isgteurope-Lovelace24",
     ]
+
+
+def test_non_json_response_raises_and_caches_nothing(tmp_path, monkeypatch):
+    import os
+
+    import pytest
+
+    from conflens import sources
+
+    # DBLP's bot check: HTTP 202 with an HTML page instead of JSON.
+    monkeypatch.setattr(
+        sources, "_robust_get",
+        lambda *a, **k: "<html><title>Making sure you're not a bot!</title></html>",
+    )
+    src = DBLPSource(cache_dir=str(tmp_path))
+    with pytest.raises(RuntimeError, match="did not return JSON"):
+        src.list_papers("isgteurope 2024")
+    assert not any(f.startswith("dblp_") for f in os.listdir(tmp_path))
+
+
+def test_empty_result_is_not_cached(tmp_path, monkeypatch):
+    import os
+
+    from conflens import sources
+
+    monkeypatch.setattr(
+        sources, "_robust_get",
+        lambda *a, **k: '{"result": {"hits": {"@total": "0", "hit": []}}}',
+    )
+    src = DBLPSource(cache_dir=str(tmp_path))
+    assert src.list_papers("isgteurope 2099") == []
+    assert not any(f.startswith("dblp_") for f in os.listdir(tmp_path))

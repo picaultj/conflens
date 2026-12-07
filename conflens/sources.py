@@ -13,6 +13,11 @@ Sources shipping today:
 * **emnlp** / **naacl** — EMNLP and NAACL proceedings, which also live on the ACL
   Anthology; the same adapter as ``aclanthology`` with the respective event
   prefilled (any Anthology event slug works for any of these keys).
+* **eacl** / **coling** / **aacl** / **conll** / **tacl** — more ACL Anthology
+  venues, same adapter (pre-2020 events with ``P19-1001``-style IDs work too).
+* **icml** / **aistats** / **colt** / **uai** / **corl** — PMLR volumes
+  (:class:`PMLRSource`); one BibTeX file per volume carries titles, authors,
+  PDF links and abstracts. Targets are ``"ICML 2025"``-style or ``v267``.
 * **ijcai** — IJCAI accepted-paper pages (e.g. ``2026.ijcai.org/accepted-papers``),
   where every paper's title, authors, abstract and keywords live on one page.
 * **openreview** — OpenReview venues (ICLR, NeurIPS, …) via the public JSON API;
@@ -647,11 +652,12 @@ class DBLPSource:
 
         hits = self._fetch_hits(key)
         papers = self.parse_hits(hits)
-        try:
-            with open(cache, "w", encoding="utf-8") as fh:
-                json.dump({"key": key, "papers": [p.to_dict() for p in papers]}, fh)
-        except OSError:
-            pass
+        if papers:  # never cache an empty listing — it would stick until "Refresh"
+            try:
+                with open(cache, "w", encoding="utf-8") as fh:
+                    json.dump({"key": key, "papers": [p.to_dict() for p in papers]}, fh)
+            except OSError:
+                pass
         return papers
 
     def _fetch_hits(self, proc_key: str) -> list[dict]:
@@ -672,8 +678,14 @@ class DBLPSource:
             )
             try:
                 result = json.loads(raw).get("result", {})
-            except json.JSONDecodeError:
-                break
+            except json.JSONDecodeError as e:
+                # DBLP answers bot-suspected clients with an HTML challenge page
+                # (HTTP 202). Fail loudly instead of returning a silent empty list.
+                snippet = _clean(raw)[:120]
+                raise RuntimeError(
+                    "DBLP did not return JSON (it may be rate-limiting or showing a "
+                    f"bot check — try again later). Response began: {snippet!r}"
+                ) from e
             batch = result.get("hits", {}).get("hit", []) or []
             hits.extend(batch)
             total = int(result.get("hits", {}).get("@total", len(hits)) or 0)
@@ -735,6 +747,294 @@ class DBLPSource:
 
 
 # ---------------------------------------------------------------------------
+# PMLR source (ICML, AISTATS, COLT, UAI, CoRL, … on proceedings.mlr.press)
+# ---------------------------------------------------------------------------
+# Every PMLR volume publishes one BibTeX file with each paper's title, authors,
+# PDF, landing page AND abstract, so a whole conference is a single request.
+_PMLR_URL_VOLUME = re.compile(r"proceedings\.mlr\.press/v(\d+)", re.IGNORECASE)
+_PMLR_INDEX_ITEM = re.compile(
+    r'<a href="v(?P<vol>\d+)/?"><b>Volume\s*\d+</b></a>\s*(?P<title>[^<]+)', re.IGNORECASE
+)
+_PMLR_PREFACE = re.compile(r":\s*Preface\s*$|^Preface\b|^Front\s*matter\b", re.IGNORECASE)
+_BIB_ENTRY = re.compile(r"@(?P<type>[A-Za-z]+)\s*\{\s*(?P<key>[^,\s]+)\s*,", re.IGNORECASE)
+_BIB_FIELD = re.compile(r"(?P<name>[A-Za-z]+)\s*=\s*", re.IGNORECASE)
+
+# LaTeX accent macro -> Unicode combining mark (e.g. \'{e} -> é, \v{c} -> č).
+_LATEX_ACCENTS = {
+    "'": "\u0301", "`": "\u0300", '"': "\u0308", "^": "\u0302", "~": "\u0303",
+    "=": "\u0304", ".": "\u0307", "u": "\u0306", "v": "\u030c", "H": "\u030b",
+    "c": "\u0327", "k": "\u0328", "r": "\u030a",
+}
+_LATEX_ACCENT = re.compile(
+    r"\\(?P<acc>['`\"^~=.]|[uvHckr](?![A-Za-z]))\s*(?:\{\s*(?P<a>\\?[A-Za-z])\s*\}|(?P<b>\\?[A-Za-z]))"
+)
+_LATEX_LETTERS = {
+    r"\i": "ı", r"\j": "ȷ", r"\l": "ł", r"\L": "Ł", r"\o": "ø", r"\O": "Ø",
+    r"\ss": "ß", r"\ae": "æ", r"\AE": "Æ", r"\oe": "œ", r"\OE": "Œ", r"\aa": "å", r"\AA": "Å",
+}
+_LATEX_LETTER = re.compile(r"\\(ss|ae|AE|oe|OE|aa|AA|[ijlLoO])(?![A-Za-z])")
+# Font/style wrappers whose argument is kept as plain text (\mathcal{D} -> D).
+_LATEX_STYLE = re.compile(
+    r"\\(?:math(?:cal|bf|rm|bb|it|sf|tt|frak|scr)|text(?:bf|it|rm|sc|tt|sf)?|emph|"
+    r"boldsymbol|operatorname|mbox|hbox)\s*(?=\{)"
+)
+# Common math symbols in titles/abstracts; any other \macro keeps its name.
+_LATEX_SYMBOLS = {
+    "times": "×", "ell": "ℓ", "cdot": "·", "infty": "∞", "leq": "≤", "le": "≤",
+    "geq": "≥", "ge": "≥", "neq": "≠", "approx": "≈", "sim": "~", "pm": "±",
+    "rightarrow": "→", "to": "→", "leftarrow": "←", "log": "log", "sqrt": "√",
+    "in": "∈", "sum": "Σ", "prod": "Π", "partial": "∂", "nabla": "∇", "ldots": "…",
+    "dots": "…", "cdots": "…",
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε",
+    "varepsilon": "ε", "zeta": "ζ", "eta": "η", "theta": "θ", "kappa": "κ",
+    "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ", "pi": "π", "rho": "ρ",
+    "sigma": "σ", "tau": "τ", "phi": "φ", "varphi": "φ", "chi": "χ", "psi": "ψ",
+    "omega": "ω", "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ",
+    "Sigma": "Σ", "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
+}
+_LATEX_MACRO = re.compile(r"\\([A-Za-z]+)")
+
+
+def _latex_to_text(text: str) -> str:
+    """Turn the LaTeX found in BibTeX titles/names into plain Unicode text."""
+    import unicodedata
+
+    def accent(m: re.Match) -> str:
+        letter = m.group("a") or m.group("b") or ""
+        if letter in (r"\i", r"\j"):  # dotless i/j only exist to carry an accent
+            letter = letter[1]
+        return letter.lstrip("\\") + _LATEX_ACCENTS[m.group("acc")]
+
+    text = re.sub(r"\\{2,}", r"\\", text)               # over-escaped "\\macro"
+    text = re.sub(r"\\[,;:! ]", " ", text)               # LaTeX spacing commands
+    text = _LATEX_ACCENT.sub(accent, text)
+    text = _LATEX_LETTER.sub(lambda m: _LATEX_LETTERS["\\" + m.group(1)], text)
+    text = text.replace(r"\&", "&").replace(r"\%", "%").replace(r"\_", "_").replace("~", " ")
+    text = text.replace(r"\{", "{").replace(r"\}", "}").replace(r"\$", "$")
+    text = _LATEX_STYLE.sub("", text)
+    text = _LATEX_MACRO.sub(lambda m: _LATEX_SYMBOLS.get(m.group(1), m.group(1)), text)
+    text = text.replace("{", "").replace("}", "").replace("$", "")
+    return _clean(unicodedata.normalize("NFC", text))
+
+
+def _split_bib_authors(value: str) -> list[str]:
+    """Split a BibTeX author list on top-level ``and`` and flip "Last, First"."""
+    parts: list[str] = []
+    depth, start, i = 0, 0, 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif depth == 0 and value[i : i + 5].lower() == " and ":
+            parts.append(value[start:i])
+            start = i + 5
+            i += 4
+        i += 1
+    parts.append(value[start:])
+    names = []
+    for raw in parts:
+        name = _latex_to_text(raw)
+        if "," in name:
+            last, first = (s.strip() for s in name.split(",", 1))
+            name = f"{first} {last}".strip()
+        if name and name.lower() != "others":
+            names.append(name)
+    return names
+
+
+def _parse_bib_fields(body: str) -> dict[str, str]:
+    """Parse ``name = {value}`` / ``name = "value"`` / ``name = 123`` pairs."""
+    fields: dict[str, str] = {}
+    pos = 0
+    while True:
+        m = _BIB_FIELD.search(body, pos)
+        if not m:
+            break
+        name, i = m.group("name").lower(), m.end()
+        if i >= len(body):
+            break
+        if body[i] in "{\"":
+            close = "}" if body[i] == "{" else '"'
+            depth, j = 0, i
+            while j < len(body):
+                c = body[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if body[i] == "{":
+                    depth += c == "{"
+                    depth -= c == "}"
+                    if depth == 0:
+                        break
+                elif c == close and j > i:
+                    break
+                j += 1
+            fields[name] = body[i + 1 : j]
+            pos = j + 1
+        else:  # bare value (number / macro) up to the next comma
+            j = body.find(",", i)
+            j = len(body) if j < 0 else j
+            fields[name] = body[i:j].strip()
+            pos = j + 1
+    return fields
+
+
+class PMLRSource:
+    """Fetch a PMLR volume (ICML, AISTATS, COLT, UAI, CoRL, …).
+
+    ``target`` is a venue + year as PMLR titles it (``"ICML 2025"``), a volume
+    (``v267`` / ``267``) or a volume URL. Venue + year are resolved to a volume
+    through PMLR's (cached) index page. One BibTeX download per volume yields
+    titles, authors, PDF links and abstracts.
+    """
+
+    name = "pmlr"
+
+    def __init__(
+        self,
+        base_url: str = "https://proceedings.mlr.press",
+        cache_dir: Optional[str] = None,
+        timeout: int = 180,
+    ) -> None:
+        self.base_url = (base_url or "https://proceedings.mlr.press").rstrip("/")
+        self.timeout = timeout
+        self.cache_dir = cache_dir or os.path.join(
+            os.path.expanduser("~"), ".cache", "conflens"
+        )
+        os.makedirs(self.cache_dir, exist_ok=True)
+
+    # -- target → volume ---------------------------------------------------- #
+    @staticmethod
+    def parse_index(page: str) -> dict[str, str]:
+        """Map normalised volume titles (``"icml 2025"``) to volume numbers."""
+        out: dict[str, str] = {}
+        for m in _PMLR_INDEX_ITEM.finditer(page):
+            title = _clean(m.group("title"))
+            title = re.sub(r"^Proceedings of\s+", "", title, flags=re.IGNORECASE)
+            out.setdefault(" ".join(title.lower().split()), m.group("vol"))
+        return out
+
+    def _index(self, force_refresh: bool = False) -> dict[str, str]:
+        cache = os.path.join(self.cache_dir, "pmlr_index.json")
+        if not force_refresh and os.path.exists(cache):
+            if time.time() - os.path.getmtime(cache) < 86400:  # new volumes appear often
+                try:
+                    with open(cache, "r", encoding="utf-8") as fh:
+                        return json.load(fh)
+                except (OSError, json.JSONDecodeError):
+                    pass
+        index = self.parse_index(_robust_get(f"{self.base_url}/", self.timeout))
+        if index:
+            try:
+                with open(cache, "w", encoding="utf-8") as fh:
+                    json.dump(index, fh)
+            except OSError:
+                pass
+        return index
+
+    def volume(self, target: str, force_refresh: bool = False) -> str:
+        """Resolve ``target`` to a PMLR volume number (as a string)."""
+        t = (target or "").strip()
+        m = _PMLR_URL_VOLUME.search(t)
+        if m:
+            return m.group(1)
+        if re.fullmatch(r"v?\d{1,4}", t, re.IGNORECASE):
+            return t.lstrip("vV")
+        key = " ".join(t.lower().split())
+        index = self._index(force_refresh)
+        if key in index:
+            return index[key]
+        matches = sorted(
+            {v for title, v in index.items() if key and title.startswith(key)}, key=int
+        )
+        if len(matches) == 1:
+            return matches[0]
+        raise RuntimeError(
+            f"Could not find a PMLR volume for {target!r}. Use the venue and year as "
+            "PMLR lists them (e.g. 'ICML 2025', 'AISTATS 2026') or a volume such as 'v267'."
+        )
+
+    def resolve_url(self, target: str) -> str:
+        t = (target or "").strip()
+        if t.startswith(("http://", "https://")):
+            return t
+        try:
+            return f"{self.base_url}/v{self.volume(t)}/"
+        except RuntimeError:
+            return f"{self.base_url}/"
+
+    # -- listing ------------------------------------------------------------ #
+    def _cache_path(self, vol: str) -> str:
+        digest = hashlib.sha1(f"{self.base_url}|{vol}".encode("utf-8")).hexdigest()[:16]
+        return os.path.join(self.cache_dir, f"pmlr_{digest}.json")
+
+    def list_papers(self, target: str, force_refresh: bool = False) -> list[Paper]:
+        vol = self.volume(target, force_refresh)
+        cache = self._cache_path(vol)
+        if not force_refresh and os.path.exists(cache):
+            try:
+                with open(cache, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                return [Paper(**p) for p in data.get("papers", [])]
+            except (OSError, json.JSONDecodeError, TypeError):
+                pass
+        bib = _robust_get(f"{self.base_url}/v{vol}/assets/bib/bibliography.bib", self.timeout)
+        papers = self.parse_bib(bib)
+        if not papers:
+            raise RuntimeError(f"PMLR volume v{vol} returned no papers.")
+        try:
+            with open(cache, "w", encoding="utf-8") as fh:
+                json.dump({"volume": vol, "papers": [p.to_dict() for p in papers]}, fh)
+        except OSError:
+            pass
+        return papers
+
+    def parse_bib(self, bib: str) -> list[Paper]:
+        """Parse a PMLR ``bibliography.bib`` into papers (no network)."""
+        papers: list[Paper] = []
+        seen: set[str] = set()
+        starts = list(_BIB_ENTRY.finditer(bib))
+        for n, m in enumerate(starts):
+            if m.group("type").lower() != "inproceedings":
+                continue  # skip the volume's own @Proceedings record
+            end = starts[n + 1].start() if n + 1 < len(starts) else len(bib)
+            f = _parse_bib_fields(bib[m.end() : end])
+            title = _latex_to_text(f.get("title", ""))
+            if not title or _PMLR_PREFACE.search(title):
+                continue  # volume prefaces are listed like papers; they aren't
+            key = m.group("key")
+            paper_id = key if key.startswith("pmlr-") else f"pmlr-{key}"
+            if paper_id in seen:
+                continue
+            seen.add(paper_id)
+            abstract = _latex_to_text(re.sub(r"</p\s*>|<br\s*/?>", " ", f.get("abstract", "")))
+            papers.append(
+                Paper(
+                    paper_id=paper_id,
+                    title=title,
+                    url=f.get("url", "").strip(),
+                    pdf_url=f.get("pdf", "").strip(),
+                    authors=_split_bib_authors(f.get("author", "")),
+                    abstract=abstract,
+                )
+            )
+        return papers
+
+    def enrich_abstracts(
+        self,
+        papers: list[Paper],
+        progress: Optional[Callable[[int, int], None]] = None,
+        force_refresh: bool = False,
+    ) -> list[Paper]:
+        # Abstracts and authors come with the BibTeX listing.
+        if progress:
+            progress(len(papers), len(papers))
+        return papers
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 SOURCES = {
@@ -758,6 +1058,38 @@ SOURCES = {
         "target": "naacl-2024",
         "base_label": "Anthology base URL",
         "target_label": "Event (slug or full URL)",
+    },
+    **{
+        key: {
+            "label": f"{label} (ACL Anthology)",
+            "base": "https://aclanthology.org",
+            "target": target,
+            "base_label": "Anthology base URL",
+            "target_label": "Event (slug or full URL)",
+        }
+        for key, label, target in [
+            ("eacl", "EACL", "eacl-2026"),
+            ("coling", "COLING", "coling-2025"),
+            ("aacl", "AACL-IJCNLP", "aacl-2025"),
+            ("conll", "CoNLL", "conll-2025"),
+            ("tacl", "TACL (journal)", "tacl-2025"),
+        ]
+    },
+    **{
+        key: {
+            "label": f"{label} (PMLR)",
+            "base": "https://proceedings.mlr.press",
+            "target": target,
+            "base_label": "PMLR base URL",
+            "target_label": "Venue + year as PMLR lists it (e.g. ICML 2025) or volume (v267)",
+        }
+        for key, label, target in [
+            ("icml", "ICML", "ICML 2026"),
+            ("aistats", "AISTATS", "AISTATS 2026"),
+            ("colt", "COLT", "COLT 2026"),
+            ("uai", "UAI", "UAI 2026"),
+            ("corl", "CoRL", "CoRL 2025"),
+        ]
     },
     "ijcai": {
         "label": "IJCAI",
@@ -801,6 +1133,10 @@ SOURCES = {
 }
 
 
+_ANTHOLOGY_KEYS = {"aclanthology", "emnlp", "naacl", "eacl", "coling", "aacl", "conll", "tacl"}
+_PMLR_KEYS = {"pmlr", "icml", "aistats", "colt", "uai", "corl"}
+
+
 def auth_fields(source: str) -> list[dict]:
     """Credential fields a source needs (empty for public sources).
 
@@ -822,10 +1158,13 @@ def make_source(
     ``auth`` carries optional per-source credentials (keyed by env-var name);
     only sources that need them (OpenReview) use it — others ignore it.
     """
-    if source in ("aclanthology", "emnlp", "naacl"):
-        # EMNLP and NAACL proceedings live on the ACL Anthology; same adapter,
+    if source in _ANTHOLOGY_KEYS:
+        # These venues' proceedings live on the ACL Anthology; same adapter,
         # different default event. Any Anthology event slug works for any key.
         return AnthologyScraper(base_url=base_url, cache_dir=cache_dir)
+    if source in _PMLR_KEYS:
+        # PMLR-hosted venues; any "<venue> <year>" or volume works for any key.
+        return PMLRSource(base_url=base_url, cache_dir=cache_dir)
     if source == "ijcai":
         return IJCAISource(base_url=base_url, cache_dir=cache_dir)
     if source == "openreview":

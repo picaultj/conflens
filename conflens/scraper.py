@@ -34,18 +34,40 @@ from .models import Paper
 _UA = "conflens/0.1 (+https://github.com/picaultj/conflens)"
 _DEFAULT_BASE = "https://aclanthology.org"
 
-# A paper landing-page anchor, e.g.  <a ... href=/2024.acl-long.1/>Title</a>
+# A paper landing-page anchor, e.g.  <a ... href=/2024.acl-long.1/>Title</a>.
+# Also matches the pre-2020 Anthology IDs, e.g. /P19-1001/ or /K19-1001/.
 _PAPER_ANCHOR = re.compile(
-    r'<a[^>]*\bhref=(?P<q>["\']?)(?P<path>/(?P<id>\d{4}\.[a-z0-9]+-[a-z0-9]+\.\d+)/)(?P=q)[^>]*>'
-    r"(?P<title>.*?)</a>",
+    r'<a[^>]*\bhref=(?P<q>["\']?)'
+    r"(?P<path>/(?P<id>\d{4}\.[a-z0-9]+-[a-z0-9]+\.\d+|[A-Z]\d{2}-\d{4})/)"
+    r"(?P=q)[^>]*>(?P<title>.*?)</a>",
     re.IGNORECASE | re.DOTALL,
 )
 
+
+def _is_frontmatter(pid: str) -> bool:
+    """True for a volume's front matter rather than a paper.
+
+    New-style IDs end in ``.0`` (``2024.acl-long.0``). Old-style IDs number the
+    front matter 0 within the volume: ``P19-1000`` (1-digit volume + 3-digit
+    paper) or, for workshops, ``W19-4300`` (2-digit volume + 2-digit paper).
+    """
+    if "." in pid:
+        return pid.rsplit(".", 1)[-1] == "0"
+    return pid.endswith("00") if pid[:1].upper() == "W" else pid.endswith("000")
+
+# The abstract card. Current pages wrap the text in
+# ``<div class=acl-markup-paragraphs><p>…</p></div>``; older ones used ``<span>``.
 _ABSTRACT = re.compile(
-    r'<div[^>]*class="[^"]*acl-abstract[^"]*"[^>]*>\s*'
-    r"(?:<h[0-9][^>]*>.*?</h[0-9]>)?\s*<span>(?P<abs>.*?)</span>",
+    r'<div[^>]*class=["\']?[^"\'>]*acl-abstract[^"\'>]*["\']?[^>]*>\s*'
+    r"(?:<h[0-9][^>]*>.*?</h[0-9]>)?\s*"
+    r"(?:<div[^>]*acl-markup-paragraphs[^>]*>(?P<paras>.*?)</div>|<span>(?P<abs>.*?)</span>)",
     re.IGNORECASE | re.DOTALL,
 )
+_PARA_BREAK = re.compile(r"</p\s*>|<br\s*/?>", re.IGNORECASE)
+
+# Bump when parse_detail changes so stale per-paper cache entries are refetched.
+# v2: abstracts in the ``acl-markup-paragraphs`` markup (v1 missed them all).
+_DETAIL_CACHE_VERSION = 2
 
 # Author meta tags appear as `<meta content="Name" name=citation_author>` — note
 # the content-before-name order and unquoted attribute names in the minified HTML.
@@ -200,8 +222,8 @@ class AnthologyScraper:
             pid = m.group("id")
             if pid in seen:
                 continue
-            # ``*.0`` entries are the proceedings front-matter, not real papers.
-            if pid.rsplit(".", 1)[-1] == "0" and not include_frontmatter:
+            # Front-matter entries (``*.0`` / ``X19-1000``) are not real papers.
+            if _is_frontmatter(pid) and not include_frontmatter:
                 continue
             title = _clean(m.group("title"))
             if not title:
@@ -224,7 +246,10 @@ class AnthologyScraper:
     def parse_detail(page: str) -> tuple[str, list[str]]:
         """Parse a paper page's HTML into ``(abstract, authors)`` (no network)."""
         m = _ABSTRACT.search(page)
-        abstract = _clean(m.group("abs")) if m else ""
+        abstract = ""
+        if m:
+            raw = m.group("paras") if m.group("paras") is not None else m.group("abs")
+            abstract = _clean(_PARA_BREAK.sub(" ", raw or ""))
         return abstract, _extract_authors(page)
 
     def _abstract_cache_path(self, pid: str) -> str:
@@ -237,9 +262,12 @@ class AnthologyScraper:
             try:
                 with open(cache, "r", encoding="utf-8") as fh:
                     data = json.load(fh)
-                paper.abstract = data.get("abstract", "")
-                paper.authors = data.get("authors", [])
-                return paper
+                # An empty abstract cached by an older parser is a miss: the old
+                # parser couldn't read the current markup, so refetch it once.
+                if data.get("abstract") or data.get("v") == _DETAIL_CACHE_VERSION:
+                    paper.abstract = data.get("abstract", "")
+                    paper.authors = data.get("authors", [])
+                    return paper
             except (OSError, json.JSONDecodeError):
                 pass
         try:
@@ -249,7 +277,14 @@ class AnthologyScraper:
         paper.abstract, paper.authors = self.parse_detail(page)
         try:
             with open(cache, "w", encoding="utf-8") as fh:
-                json.dump({"abstract": paper.abstract, "authors": paper.authors}, fh)
+                json.dump(
+                    {
+                        "v": _DETAIL_CACHE_VERSION,
+                        "abstract": paper.abstract,
+                        "authors": paper.authors,
+                    },
+                    fh,
+                )
         except OSError:
             pass
         return paper
