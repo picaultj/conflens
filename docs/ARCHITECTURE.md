@@ -29,13 +29,13 @@ flowchart TB
       REG --> DB["DBLPSource<br/>(ISGT Europe · …)"]
     end
 
-    subgraph llm["LLM providers (llm.py · make_client)"]
+    subgraph llm["LLM providers (llm.py · make_model, PydanticAI)"]
       AN["Anthropic"]
       OA["OpenAI / compatible"]
       LL["LiteLLM + custom endpoint"]
     end
 
-    CLS --> LLMHUB["llm.py"]
+    CLS --> LLMHUB["agents.py<br/>dedicated PydanticAI agents"]
     TOP --> LLMHUB
     LLMHUB --> AN & OA & LL
 
@@ -123,7 +123,8 @@ sequenceDiagram
 | `dedup.py` | `annotate_duplicates()` — dependency-free near-duplicate-title clustering (union-find + `difflib`).                                                                                                               |
 | `classifier.py` | Batched, structured-output relevance classification with on-disk cache.                                                                                                                                           |
 | `topics.py` | Topic modelling (LLM / BERTopic, multi-topic assignment) **and** per-topic synthesis (`summarize_topics`).                                                                                                        |
-| `llm.py` | Provider abstraction (`LLMClient`) + `make_client()` for Anthropic / OpenAI / LiteLLM; transient-error retry.                                                                                                     |
+| `llm.py` | Builds the PydanticAI model for Anthropic / OpenAI / LiteLLM (`make_model()`) and runs agents (`run_agent()`), surfacing failures as `LLMError`. |
+| `agents.py` | Dedicated PydanticAI agents, one per LLM task (classification, topic discovery, topic assignment, topic summary), each with a typed Pydantic output model. |
 | `pptx_export.py`, `bibtex.py` | Deterministic PowerPoint deck (`python-pptx`) and BibTeX export.                                                                                                                                                  |
 | `cache.py` | Cache location + `clear_cache()`.                                                                                                                                                                                 |
 | `models.py` | `Paper`, `Topic`, `AnalysisResult` dataclasses (+ `to_dict`/`from_dict` for save/load).                                                                                                                           |
@@ -215,8 +216,10 @@ everything.
   `OpenReviewSource`) — the pipeline only depends on the three methods. If the
   proceedings already live on the ACL Anthology, just add a registry entry
   pointing at `AnthologyScraper` (as EMNLP and NAACL do).
-- **Add an LLM provider**: add an `LLMClient` subclass in `llm.py` and a branch
-  in `make_client()`. Classification and summarization work through the same
-  `structured()` interface, so nothing downstream changes.
+- **Add an LLM provider**: add a branch in `llm.make_model()` returning the
+  matching PydanticAI model. The dedicated agents are model-agnostic, so nothing
+  downstream changes.
+- **Add an LLM task**: define a new agent + Pydantic output model in
+  `agents.py` and call it with `llm.run_agent()`.
 - **Swap topic modelling**: `topics.model_topics()` dispatches on a backend
   string (`llm` / `bertopic`).

@@ -7,7 +7,7 @@ from typing import Optional
 
 from . import classifier, dedup
 from . import topics as topic_mod
-from .llm import make_client
+from .llm import make_model
 from .models import AnalysisResult
 from .sources import make_source
 
@@ -47,7 +47,7 @@ class AnalysisConfig:
     theme: str = "Agentic AI"
     theme_definition: str = ""     # optional clarification of what the theme includes/excludes
     provider: str = "openai"    # "anthropic" | "openai" | "litellm"
-    model: str = "gpt-5.4"
+    model: str = "gpt-6-luna"
     llm_base_url: str = ""         # custom endpoint (LiteLLM / OpenAI-compatible)
     api_key: str = ""              # overrides the provider's env var if set
     max_papers: int = 150
@@ -128,7 +128,7 @@ def run_analysis(
         progress.check_cancel()
 
         # 3. Classify ---------------------------------------------------
-        client = make_client(cfg.provider, cfg.model, cfg.api_key, cfg.llm_base_url)
+        model = make_model(cfg.provider, cfg.model, cfg.api_key, cfg.llm_base_url)
 
         def cls_prog(done: int, total: int) -> None:
             progress.set(
@@ -139,7 +139,7 @@ def run_analysis(
         # re-apply the confidence cut-off live without a re-run. The run's
         # ``min_confidence`` is carried on the result as the default display cut.
         relevant = classifier.classify_papers(
-            client,
+            model,
             cfg.theme,
             papers,
             min_confidence=0.0,
@@ -171,7 +171,7 @@ def run_analysis(
         progress.set("topics", "Discovering topics…", 0.0)
         result.topics = topic_mod.model_topics(
             cfg.topic_backend,
-            client,
+            model,
             cfg.theme,
             relevant,
             n_topics=cfg.n_topics,
@@ -186,7 +186,7 @@ def run_analysis(
 
         progress.set("summarize", "Summarising topics…", 0.0)
         topic_mod.summarize_topics(
-            client,
+            model,
             cfg.theme,
             result.topics,
             relevant,

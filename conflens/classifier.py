@@ -5,43 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
-from .llm import LLMClient
+from .agents import classification_agent
+from .llm import run_agent
 from .models import Paper
+
+if TYPE_CHECKING:  # pragma: no cover
+    from pydantic_ai.models import Model
 
 _BATCH_SIZE = 20
 _ABSTRACT_CHARS = 900  # keep prompts cheap; the title + opening of the abstract is plenty
-
-_SYSTEM = (
-    "You are an expert research librarian for NLP and machine-learning venues. "
-    "You decide whether each paper is genuinely about a given theme. Judge by the "
-    "paper's actual contribution, not incidental keyword matches. Be precise: a paper "
-    "that merely mentions the theme in passing is NOT relevant; a paper whose core "
-    "contribution advances the theme IS relevant."
-)
-
-_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "results": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "index": {"type": "integer"},
-                    "relevant": {"type": "boolean"},
-                    "confidence": {"type": "number"},
-                    "reason": {"type": "string"},
-                },
-                "required": ["index", "relevant", "confidence", "reason"],
-                "additionalProperties": False,
-            },
-        }
-    },
-    "required": ["results"],
-    "additionalProperties": False,
-}
 
 
 def _batch_prompt(theme: str, batch: list[Paper], offset: int, theme_definition: str = "") -> str:
@@ -80,7 +54,7 @@ def _cache_path(cache_dir: str, cache_sig: str, theme: str, theme_definition: st
 
 
 def classify_papers(
-    client: LLMClient,
+    model: "Model",
     theme: str,
     papers: list[Paper],
     min_confidence: float = 0.5,
@@ -143,14 +117,14 @@ def classify_papers(
             cancel()
         batch = todo[start : start + _BATCH_SIZE]
         prompt = _batch_prompt(theme, batch, start, theme_definition)
-        data = client.structured(_SYSTEM, prompt, _SCHEMA, max_tokens=4000, effort="low")
-        by_index = {r["index"]: r for r in data.get("results", [])}
+        output = run_agent(classification_agent, prompt, model, max_tokens=4000)
+        by_index = {r.index: r for r in output.results}
         for i, paper in enumerate(batch):
-            r = by_index.get(start + i) or {}
+            r = by_index.get(start + i)
             entry = {
-                "relevant": bool(r.get("relevant")),
-                "confidence": float(r.get("confidence", 0.0)),
-                "reason": r.get("reason", ""),
+                "relevant": bool(r and r.relevant),
+                "confidence": float(r.confidence) if r else 0.0,
+                "reason": r.reason if r else "",
                 "hash": _content_hash(paper),
             }
             raw[paper.paper_id] = entry
