@@ -14,10 +14,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
-from .llm import LLMClient
+from .agents import topic_assignment_agent, topic_discovery_agent, topic_summary_agent
+from .llm import run_agent
 from .models import Paper, Topic
+
+if TYPE_CHECKING:  # pragma: no cover
+    from pydantic_ai.models import Model
 
 _ABSTRACT_CHARS = 700
 _ASSIGN_BATCH = 25
@@ -30,60 +34,6 @@ def _theme_block(theme: str, theme_definition: str = "") -> str:
         block += f"\nScope of the theme (what counts / doesn't): {theme_definition.strip()}"
     return block
 
-_DISCOVER_SYSTEM = (
-    "You are a research analyst building a topic taxonomy. Given a set of papers that "
-    "all relate to one broad theme, identify the most salient, distinct sub-topics. "
-    "Topics must be specific enough to be useful and broad enough to group several "
-    "papers. Avoid overlap; prefer descriptive, conference-track-style names."
-)
-
-_DISCOVER_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "topics": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "description": {"type": "string"},
-                },
-                "required": ["name", "description"],
-                "additionalProperties": False,
-            },
-        }
-    },
-    "required": ["topics"],
-    "additionalProperties": False,
-}
-
-_ASSIGN_SYSTEM = (
-    "You assign each paper to the topic(s) it fits from a fixed list. Pick the single "
-    "best-fitting topic (the primary) by the paper's core contribution. Add a SECOND "
-    "topic only if the paper substantially contributes to it as well — most papers get "
-    "one topic. Return `topic_ids` (one or two topic ids), best-fitting first."
-)
-
-_ASSIGN_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "assignments": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "index": {"type": "integer"},
-                    "topic_ids": {"type": "array", "items": {"type": "integer"}},
-                },
-                "required": ["index", "topic_ids"],
-                "additionalProperties": False,
-            },
-        }
-    },
-    "required": ["assignments"],
-    "additionalProperties": False,
-}
-
 
 def _short(paper: Paper) -> str:
     abstract = (paper.abstract or "").strip()
@@ -93,7 +43,7 @@ def _short(paper: Paper) -> str:
 
 
 def _discover_topics(
-    client: LLMClient, theme: str, papers: list[Paper], n_topics: int, theme_definition: str = ""
+    model: "Model", theme: str, papers: list[Paper], n_topics: int, theme_definition: str = ""
 ) -> list[Topic]:
     lines = [
         _theme_block(theme, theme_definition),
@@ -104,17 +54,15 @@ def _discover_topics(
     ]
     for p in papers:
         lines.append(f"- {p.title}")
-    data = client.structured(
-        _DISCOVER_SYSTEM, "\n".join(lines), _DISCOVER_SCHEMA, max_tokens=2000, effort="medium"
-    )
-    topics = []
-    for i, t in enumerate(data.get("topics", [])[:n_topics]):
-        topics.append(Topic(topic_id=i, name=t["name"], description=t.get("description", "")))
-    return topics
+    output = run_agent(topic_discovery_agent, "\n".join(lines), model, max_tokens=2000)
+    return [
+        Topic(topic_id=i, name=t.name, description=t.description)
+        for i, t in enumerate(output.topics[:n_topics])
+    ]
 
 
 def _assign_topics(
-    client: LLMClient,
+    model: "Model",
     papers: list[Paper],
     topics: list[Topic],
     progress: Optional[Callable[[int, int], None]] = None,
@@ -129,10 +77,8 @@ def _assign_topics(
         lines = ["Topics:", topic_menu, "", "Papers:"]
         for i, p in enumerate(batch):
             lines.append(f"[{start + i}] {_short(p)}")
-        data = client.structured(
-            _ASSIGN_SYSTEM, "\n".join(lines), _ASSIGN_SCHEMA, max_tokens=3000, effort="low"
-        )
-        by_index = {a["index"]: a.get("topic_ids", []) for a in data.get("assignments", [])}
+        output = run_agent(topic_assignment_agent, "\n".join(lines), model, max_tokens=3000)
+        by_index = {a.index: a.topic_ids for a in output.assignments}
         valid_ids = {t.topic_id for t in topics}
         for i, paper in enumerate(batch):
             ids: list[int] = []
@@ -148,7 +94,7 @@ def _assign_topics(
 
 
 def model_topics_llm(
-    client: LLMClient,
+    model: "Model",
     theme: str,
     papers: list[Paper],
     n_topics: int = 8,
@@ -157,10 +103,10 @@ def model_topics_llm(
 ) -> list[Topic]:
     if not papers:
         return []
-    topics = _discover_topics(client, theme, papers, n_topics, theme_definition)
+    topics = _discover_topics(model, theme, papers, n_topics, theme_definition)
     if not topics:
         topics = [Topic(topic_id=0, name=theme, description="All selected papers.")]
-    _assign_topics(client, papers, topics, progress)
+    _assign_topics(model, papers, topics, progress)
     by_id = {t.topic_id: t for t in topics}
     for p in papers:
         for tid in p.topic_ids:
@@ -217,7 +163,7 @@ def model_topics_bertopic(
 
 def model_topics(
     backend: str,
-    client: Optional[LLMClient],
+    model: Optional["Model"],
     theme: str,
     papers: list[Paper],
     n_topics: int = 8,
@@ -226,8 +172,8 @@ def model_topics(
 ) -> list[Topic]:
     if backend == "bertopic":
         return model_topics_bertopic(theme, papers, n_topics)
-    assert client is not None
-    return model_topics_llm(client, theme, papers, n_topics, progress, theme_definition)
+    assert model is not None
+    return model_topics_llm(model, theme, papers, n_topics, progress, theme_definition)
 
 
 # ---------------------------------------------------------------------------
@@ -235,25 +181,6 @@ def model_topics(
 # ---------------------------------------------------------------------------
 _SUMMARY_MAX_PAPERS = 30      # cap papers per prompt to bound tokens
 _SUMMARY_ABSTRACT_CHARS = 600
-
-_SUMMARY_SYSTEM = (
-    "You are a research analyst synthesising a cluster of related papers. Write a "
-    "short description of what the cluster is collectively about, then extract the "
-    "MAIN FINDINGS that are COMMON across the papers — shared methods, recurring "
-    "results, consensus positions, common problems or approaches. Focus on what "
-    "recurs across multiple papers, NOT points specific to a single paper. Each "
-    "finding must be a single, self-contained sentence."
-)
-
-_SUMMARY_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "description": {"type": "string"},
-        "findings": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["description", "findings"],
-    "additionalProperties": False,
-}
 
 
 def _summary_prompt(theme: str, topic: Topic, papers: list[Paper], theme_definition: str = "") -> str:
@@ -295,7 +222,7 @@ def _summary_cache_path(cache_dir: str, cache_sig: str, theme: str, theme_defini
 
 
 def summarize_topics(
-    client: LLMClient,
+    model: "Model",
     theme: str,
     topics: list[Topic],
     papers: list[Paper],
@@ -342,15 +269,14 @@ def summarize_topics(
             batch = [by_id[pid] for pid in topic.paper_ids if pid in by_id]
             batch = batch[:_SUMMARY_MAX_PAPERS]
             try:
-                data = client.structured(
-                    _SUMMARY_SYSTEM,
+                output = run_agent(
+                    topic_summary_agent,
                     _summary_prompt(theme, topic, batch, theme_definition),
-                    _SUMMARY_SCHEMA,
+                    model,
                     max_tokens=1500,
-                    effort="medium",
                 )
-                topic.description = data.get("description", topic.description) or topic.description
-                topic.findings = [str(f) for f in data.get("findings", [])][:10]
+                topic.description = output.description or topic.description
+                topic.findings = [str(f) for f in output.findings][:10]
                 cache[sig] = {"description": topic.description, "findings": topic.findings}
                 if cache_path:
                     try:

@@ -40,8 +40,8 @@ uv build                   # wheel + sdist build
 ```
 
 The tests live in `tests/` and are deterministic: parsers run on HTML/JSON
-fixtures and the LLM stages use a fake `LLMClient` (a class with a
-`structured()` method), so **no network or API keys are needed**. When you add
+fixtures and the LLM stages run the real PydanticAI agents on an offline
+`FunctionModel` / `TestModel`, so **no network or API keys are needed**. When you add
 behaviour, add a test next to the matching `tests/test_*.py`.
 
 Beyond the automated gate, for changes with real runtime surface:
@@ -67,19 +67,22 @@ regexes over heavyweight parsers, small focused modules).
 | Exports | `pptx_export.py`, `bibtex.py` |
 | Orchestration | `pipeline.py` (`AnalysisConfig`, `run_analysis`) |
 | Sources | `sources.py` (registry + `make_source`; `IJCAISource`, `OpenReviewSource`, `PSCCSource`, `DBLPSource`), `scraper.py` (`AnthologyScraper` — also serves EMNLP/NAACL) |
-| LLM providers | `llm.py` (`LLMClient`, `make_client`) |
+| LLM providers | `llm.py` (`make_model`, `run_agent`) |
+| LLM agents | `agents.py` (one PydanticAI agent + output model per task) |
 | Classify / topics | `classifier.py`, `topics.py` |
 | Near-duplicate detection | `dedup.py` (`annotate_duplicates`) |
 | Cache / models | `cache.py`, `models.py` |
 
 ## Conventions
 
-- **All LLM calls go through `llm.py`'s `structured()`** — never call a provider
-  SDK directly from `classifier.py` / `topics.py`.
+- **All LLM calls are dedicated PydanticAI agents** defined in `agents.py` and run
+  with `llm.run_agent(agent, prompt, model)` — never call a provider SDK directly
+  from `classifier.py` / `topics.py`. A new LLM task gets its own agent + typed
+  Pydantic output model.
 - **Add a conference**: implement `resolve_url` / `list_papers` /
   `enrich_abstracts` in `sources.py`, then register it in `SOURCES`.
-- **Add an LLM provider**: add an `LLMClient` subclass + a branch in
-  `make_client()`. Everything downstream uses the same interface.
+- **Add an LLM provider**: add a branch in `make_model()` returning the matching
+  PydanticAI model. Every agent runs on any model unchanged.
 - **Anything expensive should be cached** under `cache.default_cache_dir()`,
   keyed so a re-run with the same inputs is free (see the caching table in
   ARCHITECTURE.md). Respect the `force_refresh` flag.
@@ -87,13 +90,13 @@ regexes over heavyweight parsers, small focused modules).
 
 ## LLM / model notes
 
-- Default model is `gpt-5.4` (OpenAI); structured output uses
-  `output_config.format` (Anthropic) or JSON-object mode + schema-in-prompt
-  (OpenAI/LiteLLM).
-- The `effort` parameter is only sent to models that support it (e.g. **not**
-  Haiku 4.5 — it 400s). See `_EFFORT_MODELS` in `llm.py`.
-- OpenAI/LiteLLM calls fall back gracefully (drop `response_format`, then
-  `temperature`) for models/endpoints that reject them.
+- Default model is `gpt-6-luna` (OpenAI / LiteLLM providers).
+- LLM calls use **PydanticAI**: providers map to `AnthropicModel`,
+  `OpenAIChatModel` (+ `base_url` for OpenAI-compatible endpoints) and
+  `OpenAIChatModel` + `LiteLLMProvider` (LiteLLM endpoint/proxy).
+- Structured output is validated against each agent's Pydantic model; an invalid
+  answer is re-prompted (`AGENT_RETRIES` in `llm.py`). Transient HTTP errors are
+  retried by the provider SDKs. Failures surface as `LLMError`.
 
 ## Git workflow
 

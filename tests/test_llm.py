@@ -1,88 +1,95 @@
 import pytest
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.models.test import TestModel
 
-from conflens import llm
-
-
-def test_extract_json_plain():
-    assert llm._extract_json('{"a": 1}') == {"a": 1}
-
-
-def test_extract_json_fenced():
-    assert llm._extract_json('```json\n{"a": 1}\n```') == {"a": 1}
+from conflens import agents, llm
 
 
-def test_extract_json_with_prose():
-    assert llm._extract_json('Sure! {"a": 2} done') == {"a": 2}
+# -- model factory ------------------------------------------------------------ #
+def test_make_model_anthropic():
+    m = llm.make_model("anthropic", "claude-opus-4-8", api_key="k")
+    assert isinstance(m, AnthropicModel)
+    assert m.model_name == "claude-opus-4-8"
 
 
-def test_extract_json_invalid_raises():
+def test_make_model_openai_compatible_base_url():
+    m = llm.make_model("openai", "gpt-5.4", api_key="k", base_url="https://proxy.example/v1")
+    assert isinstance(m, OpenAIChatModel)
+    assert m.model_name == "gpt-5.4"
+    assert str(m.client.base_url).startswith("https://proxy.example/v1")
+
+
+def test_make_model_litellm():
+    m = llm.make_model("litellm", "openai/gpt-4o", api_key="k", base_url="https://litellm.example")
+    assert isinstance(m, OpenAIChatModel)
+    assert m.model_name == "openai/gpt-4o"
+    assert str(m.client.base_url).startswith("https://litellm.example")
+
+
+def test_make_model_strips_blank_inputs():
+    m = llm.make_model("openai", "  gpt-5.4  ", api_key="  k ", base_url="   ")
+    assert m.model_name == "gpt-5.4"
+
+
+def test_make_model_rejects_unknown_provider_and_empty_model():
     with pytest.raises(llm.LLMError):
-        llm._extract_json("not json at all")
+        llm.make_model("nope", "m", api_key="k")
+    with pytest.raises(llm.LLMError):
+        llm.make_model("openai", "  ", api_key="k")
 
 
-class _RateLimit(Exception):
-    status_code = 429
+def test_catalogue_consistent():
+    for p in llm.PROVIDERS:
+        assert llm.DEFAULT_MODELS[p]
+        assert llm.MODEL_SUGGESTIONS[p]
 
 
-class _Auth(Exception):
-    status_code = 401
+def test_env_key_for(monkeypatch):
+    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "oa")
+    assert llm.env_key_for("openai") == "oa"
+    assert llm.env_key_for("litellm") == "oa"  # falls back to the OpenAI key
+    monkeypatch.setenv("LITELLM_API_KEY", "ll")
+    assert llm.env_key_for("litellm") == "ll"
+    assert llm.env_key_for("unknown") is None
 
 
-def test_is_transient():
-    assert llm._is_transient(_RateLimit()) is True
-    assert llm._is_transient(_Auth()) is False
-    assert llm._is_transient(Exception("Connection reset by peer")) is True
-    assert llm._is_transient(Exception("bad request: invalid schema")) is False
+# -- dedicated agents ----------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "agent, output_type",
+    [
+        (agents.classification_agent, agents.Classification),
+        (agents.topic_discovery_agent, agents.TopicTaxonomy),
+        (agents.topic_assignment_agent, agents.TopicAssignments),
+        (agents.topic_summary_agent, agents.TopicSummary),
+    ],
+)
+def test_each_agent_returns_its_typed_output(agent, output_type):
+    out = llm.run_agent(agent, "prompt", TestModel())
+    assert isinstance(out, output_type)
 
 
-def test_retry_retries_transient_then_succeeds(monkeypatch):
-    monkeypatch.setattr(llm.time, "sleep", lambda *_: None)  # no real waiting
+def test_run_agent_retries_invalid_output_then_succeeds():
     calls = {"n": 0}
 
-    def flaky():
+    def respond(messages, info):
         calls["n"] += 1
-        if calls["n"] < 3:
-            raise _RateLimit("rate limit")
-        return "ok"
+        name = info.output_tools[0].name
+        if calls["n"] == 1:  # schema violation → PydanticAI re-prompts the model
+            return ModelResponse(parts=[ToolCallPart(name, {"description": 3})])
+        return ModelResponse(parts=[ToolCallPart(name, {"description": "d", "findings": ["f"]})])
 
-    assert llm._retry(flaky, max_attempts=4) == "ok"
-    assert calls["n"] == 3
-
-
-def test_retry_gives_up_on_non_transient(monkeypatch):
-    monkeypatch.setattr(llm.time, "sleep", lambda *_: None)
-    calls = {"n": 0}
-
-    def boom():
-        calls["n"] += 1
-        raise _Auth("invalid key")
-
-    with pytest.raises(_Auth):
-        llm._retry(boom, max_attempts=4)
-    assert calls["n"] == 1  # not retried
+    out = llm.run_agent(agents.topic_summary_agent, "p", FunctionModel(respond))
+    assert out.findings == ["f"]
+    assert calls["n"] == 2
 
 
-def test_openai_compat_falls_back_then_retries(monkeypatch):
-    monkeypatch.setattr(llm.time, "sleep", lambda *_: None)
-    seen = []
+def test_run_agent_wraps_failures_in_llm_error():
+    def never_valid(messages, info):
+        return ModelResponse(parts=[TextPart("no structured answer")])
 
-    class Msg:
-        def __init__(self, c):
-            self.message = type("M", (), {"content": c})
-
-    class Resp:
-        def __init__(self, c):
-            self.choices = [Msg(c)]
-
-    def create(**kw):
-        seen.append(kw)
-        if "response_format" in kw:
-            raise Exception("response_format not supported")   # non-transient → next opts
-        if kw.get("temperature") == 0:
-            raise _RateLimit("rate limit")                     # transient → retried
-        return Resp('{"ok": true}')
-
-    out = llm._openai_compat_call(create, "m", [{"role": "user", "content": "hi"}], 100)
-    assert out == '{"ok": true}'
-    # response_format attempt (1), temperature attempt retried (>=2), then bare attempt
-    assert len(seen) >= 3
+    with pytest.raises(llm.LLMError, match="topic-summary"):
+        llm.run_agent(agents.topic_summary_agent, "p", FunctionModel(never_valid))

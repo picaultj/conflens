@@ -116,13 +116,16 @@ To also build the optional BERTopic backend into the image:
 
 ### LLM providers
 
-The classifier and topic engine work with three providers, chosen in the UI:
+Every LLM task (classification, topic discovery, topic assignment, topic
+summaries) is a dedicated [PydanticAI](https://ai.pydantic.dev) agent with a
+typed output model, so answers are schema-validated (and re-asked when invalid).
+The agents run on any of three providers, chosen in the UI:
 
 | Provider | API key (env var or the in-app field) | Notes |
 |----------|----------------------------------------|-------|
 | **Anthropic** (default) | `ANTHROPIC_API_KEY` | Claude models, native structured output |
 | **OpenAI** | `OPENAI_API_KEY` | OpenAI or any OpenAI-compatible base URL |
-| **LiteLLM** | `LITELLM_API_KEY` / `OPENAI_API_KEY` | point **LLM endpoint** at your own LiteLLM URL |
+| **LiteLLM** | `LITELLM_API_KEY` / `OPENAI_API_KEY` | point **LLM endpoint** at your own LiteLLM URL (OpenAI-compatible API) |
 
 In the app, pick the
 **LLM provider**, set the **Model**, and (for LiteLLM / OpenAI-compatible
@@ -166,7 +169,7 @@ data-model and caching diagrams, plus extension points.
 | Classify | `conflens/classifier.py` | Batched, structured-output calls; relevance + confidence + a one-line reason per paper (cached). |
 | Topic model | `conflens/topics.py` | `llm` backend derives a taxonomy and assigns papers (primary + optional secondary topic); `bertopic` backend optional. |
 | Summarize | `conflens/topics.py` | Per-topic description + common findings across the topic's papers (cached). |
-| LLM providers | `conflens/llm.py` | One `structured()` interface over Anthropic / OpenAI / LiteLLM. |
+| LLM agents | `conflens/agents.py`, `conflens/llm.py` | Dedicated PydanticAI agents (one per task) running on an Anthropic / OpenAI / LiteLLM model. |
 | Orchestrate | `conflens/pipeline.py` | Runs the stages with progress reporting and cooperative cancel. |
 | UI / exports | `conflens/app.py`, `pptx_export.py`, `bibtex.py` | NiceGUI; ECharts chart; interactive results view; PPTX / BibTeX / JSON / CSV export. |
 
@@ -203,8 +206,8 @@ data-model and caching diagrams, plus extension points.
   into classification, topic discovery, and summaries to sharpen relevance, and
   is part of the classification cache key.
 - **LLM provider** — Anthropic (default), OpenAI, or LiteLLM.
-- **Model** — free-text; defaults per provider (e.g. `claude-opus-4-8`,
-  `gpt-4o-mini`). Suggestions appear as placeholder text.
+- **Model** — free-text; defaults per provider (`gpt-6-luna` for OpenAI /
+  LiteLLM, `claude-opus-4-8` for Anthropic). Suggestions appear as placeholder text.
 - **LLM endpoint / API key** — a custom base URL (LiteLLM or any
   OpenAI-compatible server) and an optional key override.
 - **Topic engine** — `LLM` (no extra deps) or `BERTopic` (requires the
@@ -316,5 +319,5 @@ commit** and every PR:
 - **`release.yml`** — version bump + tag on PR merge (see below).
 
 The tests are network- and API-free (parsers run on HTML fixtures; the LLM
-stages use a fake client), so they're fast and deterministic.
+stages run the real agents on an offline PydanticAI test model), so they're fast and deterministic.
 
