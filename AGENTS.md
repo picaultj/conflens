@@ -6,7 +6,8 @@ Guidance for coding agents (and humans) working in this repository. See
 ## What this is
 
 **ConfLens** — a NiceGUI web app that browses conference papers (ACL Anthology,
-EMNLP, NAACL, IJCAI, OpenReview / ICLR · NeurIPS, PSCC, and DBLP-indexed venues
+EMNLP, NAACL, EACL, COLING, AACL, CoNLL, TACL; ICML, AISTATS, COLT, UAI, CoRL via
+PMLR; IJCAI, OpenReview / ICLR · NeurIPS, PSCC, and DBLP-indexed venues
 such as ISGT Europe), classifies them against a theme with an LLM, discovers
 topics, and synthesises per-topic findings. It also
 flags near-duplicate titles and offers a fully client-side results view
@@ -66,7 +67,7 @@ regexes over heavyweight parsers, small focused modules).
 | View logic | `view.py` (filter/sort/highlight/compute_view/exports) |
 | Exports | `pptx_export.py`, `bibtex.py` |
 | Orchestration | `pipeline.py` (`AnalysisConfig`, `run_analysis`) |
-| Sources | `sources.py` (registry + `make_source`; `IJCAISource`, `OpenReviewSource`, `PSCCSource`, `DBLPSource`), `scraper.py` (`AnthologyScraper` — also serves EMNLP/NAACL) |
+| Sources | `sources.py` (registry + `make_source`; `IJCAISource`, `OpenReviewSource`, `PSCCSource`, `DBLPSource`, `PMLRSource`), `scraper.py` (`AnthologyScraper` — also serves EMNLP/NAACL/EACL/COLING/AACL/CoNLL/TACL) |
 | LLM providers | `llm.py` (`make_model`, `run_agent`) |
 | LLM agents | `agents.py` (one PydanticAI agent + output model per task) |
 | Classify / topics | `classifier.py`, `topics.py` |

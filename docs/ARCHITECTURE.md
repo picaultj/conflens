@@ -22,7 +22,8 @@ flowchart TB
     PIPE --> RES["models.py<br/>AnalysisResult"]
 
     subgraph sources["Paper sources"]
-      REG --> ACL["AnthologyScraper<br/>scraper.py<br/>(ACL · EMNLP · NAACL)"]
+      REG --> ACL["AnthologyScraper<br/>scraper.py<br/>(ACL · EMNLP · NAACL · EACL ·<br/>COLING · AACL · CoNLL · TACL)"]
+      REG --> PM["PMLRSource<br/>(ICML · AISTATS · COLT · UAI · CoRL)"]
       REG --> IJ["IJCAISource"]
       REG --> OR["OpenReviewSource<br/>(ICLR · NeurIPS)"]
       REG --> PS["PSCCSource"]
@@ -49,8 +50,12 @@ flowchart TB
     TOP -. cache .-> CACHE
 ```
 
-EMNLP and NAACL are served by the same `AnthologyScraper` as the ACL Anthology
-(different default event); OpenReview talks to the public JSON API instead of
+EMNLP, NAACL, EACL, COLING, AACL, CoNLL and TACL are served by the same
+`AnthologyScraper` as the ACL Anthology (different default event; it reads both
+current `2024.acl-long.1` and pre-2020 `P19-1001` paper IDs); `PMLRSource`
+downloads one `bibliography.bib` per PMLR volume (titles, authors, PDFs and
+abstracts in a single request, LaTeX decoded to Unicode) and resolves
+`"ICML 2025"`-style targets to a volume via PMLR's cached index page; OpenReview talks to the public JSON API instead of
 scraping HTML; PSCC reads a per-year HTML fragment from its papers-repository
 endpoint (titles + PDFs only — no abstracts, so classification is title-based);
 `DBLPSource` uses the open DBLP search API to reach IEEE-Xplore-only venues such
@@ -118,8 +123,8 @@ sequenceDiagram
 | `app.py` | **NiceGUI** GUI: configuration form, input validation, progress, and the interactive results view (ECharts chart, per-topic findings + papers, live re-threshold / search / sort / facet, save + load a run), exports. |
 | `view.py` | GUI-agnostic view logic used by `app.py`: `keywords`/`matches`/`highlight`/`sort_papers`/`compute_view` + CSV/JSON export bytes. |
 | `pipeline.py` | `AnalysisConfig` + `run_analysis()` orchestrating the stages with a `Progress` object (supports cooperative cancel).                                                                                              |
-| `sources.py` | Source interface + registry + `make_source()`; `IJCAISource`, `OpenReviewSource`, `PSCCSource`, `DBLPSource`, shared `_robust_get`.                                                                                |
-| `scraper.py` | `AnthologyScraper` (ACL Anthology adapter, also serving EMNLP / NAACL) + shared HTML helpers.                                                                                                                     |
+| `sources.py` | Source interface + registry + `make_source()`; `IJCAISource`, `OpenReviewSource`, `PSCCSource`, `DBLPSource`, `PMLRSource`, shared `_robust_get`.                                                                                |
+| `scraper.py` | `AnthologyScraper` (ACL Anthology adapter, also serving EMNLP / NAACL / EACL / COLING / AACL / CoNLL / TACL) + shared HTML helpers.                                                                                                                     |
 | `dedup.py` | `annotate_duplicates()` — dependency-free near-duplicate-title clustering (union-find + `difflib`).                                                                                                               |
 | `classifier.py` | Batched, structured-output relevance classification with on-disk cache.                                                                                                                                           |
 | `topics.py` | Topic modelling (LLM / BERTopic, multi-topic assignment) **and** per-topic synthesis (`summarize_topics`).                                                                                                        |
@@ -215,7 +220,9 @@ everything.
   scrape HTML (like `AnthologyScraper`) or call a JSON API (like
   `OpenReviewSource`) — the pipeline only depends on the three methods. If the
   proceedings already live on the ACL Anthology, just add a registry entry
-  pointing at `AnthologyScraper` (as EMNLP and NAACL do).
+  pointing at `AnthologyScraper` (as EMNLP, NAACL, EACL, … do) — add the key to
+  `_ANTHOLOGY_KEYS`; a PMLR-hosted venue likewise only needs a registry entry
+  and a key in `_PMLR_KEYS`.
 - **Add an LLM provider**: add a branch in `llm.make_model()` returning the
   matching PydanticAI model. The dedicated agents are model-agnostic, so nothing
   downstream changes.
