@@ -63,7 +63,7 @@ def main() -> None:
 
     _load_env()
     ui.run(
-        title="Conference Paper Analyzer",
+        title="ConfLens",
         host=args.host,
         port=args.port,
         reload=False,
